@@ -42,3 +42,19 @@ order. Once it is full, most candidates are rejected by one count
 comparison against tenth place, and coded words are only decoded back to
 strings when their count makes them real candidates. The ordering is
 total, so the output is identical on every run.
+
+The tier boundaries are a deliberate trade-off rather than a law of
+nature. Short words make up the bulk of ordinary text, so they earn the
+cheapest possible treatment: a direct array slot for one to three
+letters, where counting is a single indexed increment with no hashing
+and no allocation. Four to six letters still fit comfortably in a
+small integer code, so they keep the allocation-free property while
+only paying for a `Map` lookup on an integer key. Past six letters the
+balance flips — long words are comparatively rare, an integer code
+would need the same `Map` machinery anyway, and decoding it back into
+letters would cost more than slicing the word out in the first place —
+so those are counted as plain strings. In other words, the design
+spends complexity exactly where the occurrences are, and accepts the
+simple, slightly heavier path where occurrences are scarce; a text made
+entirely of long words would not benefit from the tiers, but it also
+would not be slowed down by them beyond one length check per word.

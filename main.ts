@@ -62,6 +62,13 @@ const short = new Int32Array(26 + 676 + 17576);
 // under 2^31, so keys remain small integers.
 const mid = new Map();
 // Tier 3: words of 7+ letters, counted by the word string itself.
+// The split at seven is where the integer trick stops paying: a
+// 7-letter base-26 code needs the same Map lookup as a short string
+// key, but decoding it back costs more, and long words repeat rarely
+// enough that slicing one string per occurrence is not the bottleneck.
+// Short words are the opposite -- they dominate most texts, so they
+// get the allocation-free paths above and never become strings at all
+// unless they survive into the final ten.
 const long = new Map();
 let text = null; // latin1 view of buf, built lazily on the first long word
 
@@ -100,22 +107,42 @@ while (i < n) {
   }
 }
 
+// How many words the answer holds. Named once here so the merge code
+// below reads as "the last kept place" instead of a bare 10 / 9 pair
+// whose relationship the reader has to reconstruct. This is only used
+// in the cold merge phase, never in the byte-scanning loop above, so
+// naming it costs nothing where the CPU time actually goes.
+const TOP_N = 10;
+
 // The best ten so far, as [word, count] pairs in answer order: count
 // descending, then word ascending. Plain string comparison on lowercase
 // ASCII is byte order, prefix words first, exactly as required.
 const best = [];
 
 function consider(word, count) {
+  // Fast reject once the table is full: a candidate that cannot beat
+  // the current last place -- fewer occurrences, or the same count but
+  // lexicographically later -- can never enter, so skip the insertion
+  // walk entirely. The tier merges already pre-filter on count alone;
+  // this also catches the tied-but-later case for tiers 1 and 2, whose
+  // words were only just decoded, without changing who wins a tie.
+  if (best.length === TOP_N) {
+    const last = best[TOP_N - 1];
+    if (count < last[1] || (count === last[1] && word > last[0])) return;
+  }
   // Find where this candidate belongs, walking up from the bottom.
+  // Walking from the bottom is deliberate: most survivors land near
+  // the end of a ten-entry table, so the walk is usually one or two
+  // steps rather than a scan from the top.
   let pos = best.length;
   while (pos > 0) {
     const above = best[pos - 1];
     if (above[1] > count || (above[1] === count && above[0] < word)) break;
     pos--;
   }
-  if (pos >= 10) return; // below tenth place: not in the answer
+  if (pos >= TOP_N) return; // below tenth place: not in the answer
   best.splice(pos, 0, [word, count]);
-  if (best.length > 10) best.length = 10;
+  if (best.length > TOP_N) best.length = TOP_N;
 }
 
 // Merge tier 1. Short words tend to carry the highest counts, so doing
@@ -125,7 +152,11 @@ function consider(word, count) {
 for (let idx = 0; idx < short.length; idx++) {
   const count = short[idx];
   if (count === 0) continue;
-  if (best.length === 10 && count < best[9][1]) continue;
+  // Decoding a slot back into letters is the only real work in this
+  // loop, so bail out before it whenever the count alone already
+  // proves the word cannot displace the current last place. A tied
+  // count still goes through, because the word itself may win.
+  if (best.length === TOP_N && count < best[TOP_N - 1][1]) continue;
   let word;
   if (idx < 26) {
     word = String.fromCharCode(97 + idx);
@@ -142,7 +173,7 @@ for (let idx = 0; idx < short.length; idx++) {
 // Merge tier 2: decode an integer code back to its word only when the
 // count is at least the current tenth-place count.
 mid.forEach((count, code) => {
-  if (best.length === 10 && count < best[9][1]) return;
+  if (best.length === TOP_N && count < best[TOP_N - 1][1]) return;
   let len, v;
   if (code < 456976) { len = 4; v = code; }
   else if (code < 12338352) { len = 5; v = code - 456976; }
@@ -157,8 +188,8 @@ mid.forEach((count, code) => {
 
 // Merge tier 3: the words are already strings.
 long.forEach((count, word) => {
-  if (best.length === 10) {
-    const tenth = best[9];
+  if (best.length === TOP_N) {
+    const tenth = best[TOP_N - 1];
     if (count < tenth[1] || (count === tenth[1] && word > tenth[0])) return;
   }
   consider(word, count);
